@@ -11,7 +11,7 @@ from pathlib import Path
 
 import numpy as np
 import torch
-from sklearn.metrics import f1_score, confusion_matrix
+from sklearn.metrics import f1_score, confusion_matrix, precision_score, recall_score
 
 
 def seed_everything(seed: int = 42) -> None:
@@ -56,12 +56,18 @@ def topk_accuracy(probs: np.ndarray, y: np.ndarray, k: int) -> float:
 
 def classification_metrics(probs: np.ndarray, y: np.ndarray, num_classes: int) -> dict:
     pred = probs.argmax(1)
-    per_class_f1 = f1_score(y, pred, labels=list(range(num_classes)), average=None, zero_division=0)
+    L = list(range(num_classes))
+    kw = dict(labels=L, zero_division=0)
     return {
         "top1": float((pred == y).mean()),
         "top5": topk_accuracy(probs, y, 5),
-        "macro_f1": float(f1_score(y, pred, average="macro", labels=list(range(num_classes)), zero_division=0)),
-        "per_class_f1": [float(v) for v in per_class_f1],
+        "macro_precision": float(precision_score(y, pred, average="macro", **kw)),
+        "macro_recall": float(recall_score(y, pred, average="macro", **kw)),
+        "macro_f1": float(f1_score(y, pred, average="macro", **kw)),
+        "weighted_f1": float(f1_score(y, pred, average="weighted", **kw)),
+        "per_class_precision": [float(v) for v in precision_score(y, pred, average=None, **kw)],
+        "per_class_recall": [float(v) for v in recall_score(y, pred, average=None, **kw)],
+        "per_class_f1": [float(v) for v in f1_score(y, pred, average=None, **kw)],
         "confusion": confusion_matrix(y, pred, labels=list(range(num_classes))).tolist(),
     }
 

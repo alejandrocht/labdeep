@@ -8,7 +8,7 @@ Laboratorio de Deep Learning sobre **UCF101** (13,320 videos, 101 acciones). Cub
 | ViT **preentrenado** | ViT-Small de ImageNet-21k (timm) por frame + Transformer temporal, fine-tuning completo | `vit_pretrained` |
 | Arquitectura **siamesa con triplet loss** para recuperar videos similares | `SiameseEncoder` (pesos compartidos) + triplet loss con minado *batch-hard*; métricas Recall@k, Precision@k y mAP | `features` + `siamese` |
 | **Encoder-decoder** → vector latente → **XGBoost** | Autoencoder convolucional 3D (latente de 256), luego XGBoost multiclase | `autoencoder` + `xgboost` |
-| **Analizar y comparar ViT vs XGBoost** | Tabla, curvas, matrices de confusión, F1 por clase, tiempos y un experimento de control (XGBoost sobre features del ViT) | `compare` |
+| **Analizar y comparar ViT vs XGBoost** | Accuracy, Precision, Recall y F1 (macro y por clase), matriz de confusión de cada modelo, curvas train vs validación (sobreajuste), tiempos y un experimento de control (XGBoost sobre features del ViT) | `compare` |
 
 Todo se ejecuta con **un solo comando** y deja un `REPORTE.md` con tablas y figuras.
 
@@ -97,8 +97,9 @@ Se guardan en `outputs/`:
 ```
 outputs/
 ├── REPORTE.md                 <- resumen con tablas y figuras (empieza aquí)
-├── metrics/                   <- JSON por modelo + comparacion.csv
-├── figures/                   <- PNG: comparación, curvas, confusión, recuperación, t-SNE, reconstrucciones
+├── metrics/                   <- JSON por modelo, comparacion.csv y reporte_por_clase_<modelo>.csv
+├── figures/                   <- PNG: métricas (acc/prec/recall/F1), sobreajuste (train vs val), matriz de confusión por modelo,
+│                                 precision/recall/F1 por clase, recuperación, t-SNE, reconstrucciones
 ├── checkpoints/               <- pesos de los modelos
 ├── preds/                     <- probabilidades y embeddings de test
 └── cache/                     <- frames extraídos, features y latentes (reutilizables)

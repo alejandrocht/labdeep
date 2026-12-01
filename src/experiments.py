@@ -530,6 +530,7 @@ def _fit_xgb(ctx, args, X, name, extra):
     ev = clf.evals_result()
     hist = [{"round": i + 1, "train_mlogloss": ev["validation_0"]["mlogloss"][i],
              "val_mlogloss": ev["validation_1"]["mlogloss"][i],
+             "train_acc": 1 - ev["validation_0"]["merror"][i],
              "val_acc": 1 - ev["validation_1"]["merror"][i]} for i in range(len(ev["validation_1"]["mlogloss"]))]
     best_it = int(getattr(clf, "best_iteration", len(hist) - 1))
     res.update({"name": name, "train_time_s": train_time, "infer_ms_per_clip_xgb": ms,
@@ -572,6 +573,80 @@ LABELS = {"vit_scratch": "ViT desde cero", "vit_pretrained": "ViT preentrenado",
           "xgb_autoencoder": "AE + XGBoost", "xgb_vit_features": "ViT-feat + XGBoost (extra)"}
 
 
+def _prf_from_confusion(cm):
+    cm = np.asarray(cm, float)
+    tp = np.diag(cm)
+    prec = np.divide(tp, cm.sum(0), out=np.zeros_like(tp), where=cm.sum(0) > 0)
+    rec = np.divide(tp, cm.sum(1), out=np.zeros_like(tp), where=cm.sum(1) > 0)
+    f1 = np.divide(2 * prec * rec, prec + rec, out=np.zeros_like(tp), where=(prec + rec) > 0)
+    return prec, rec, f1, cm.sum(1)
+
+
+def _plot_confusion(ax, cm, class_names, title):
+    cm = np.asarray(cm, float)
+    cmn = cm / cm.sum(1, keepdims=True).clip(min=1)
+    im = ax.imshow(cmn, cmap="Blues", vmin=0, vmax=1)
+    n = len(class_names)
+    ax.set_title(title, fontsize=10); ax.set_xlabel("predicho"); ax.set_ylabel("real")
+    if n <= 30:
+        ax.set_xticks(range(n), class_names, rotation=90, fontsize=6 if n > 15 else 8)
+        ax.set_yticks(range(n), class_names, fontsize=6 if n > 15 else 8)
+    if n <= 15:
+        for i in range(n):
+            for j in range(n):
+                if cm[i, j] > 0:
+                    ax.text(j, i, int(cm[i, j]), ha="center", va="center", fontsize=7,
+                            color="white" if cmn[i, j] > 0.5 else "black")
+    return im
+
+
+def _plot_overfitting(ctx, R):
+    """Curvas train vs validación de TODOS los modelos para diagnosticar sobreajuste."""
+    import matplotlib.pyplot as plt
+    from matplotlib.ticker import MaxNLocator
+    panels = []
+    for k in ["vit_scratch", "vit_pretrained"]:
+        if k in R:
+            h = R[k]["history"]; ep = [e["epoch"] for e in h]
+            panels.append((f"{LABELS[k]}: loss", "época", ep, [e["train_loss"] for e in h], [e["val_loss"] for e in h], "min"))
+            panels.append((f"{LABELS[k]}: accuracy", "época", ep, [e["train_acc"] for e in h], [e["val_acc"] for e in h], "max"))
+    for k in ["xgb_autoencoder", "xgb_vit_features"]:
+        if k in R:
+            h = R[k]["history"]; rd = [e["round"] for e in h]
+            panels.append((f"{LABELS[k]}: log-loss", "ronda de boosting", rd, [e["train_mlogloss"] for e in h],
+                           [e["val_mlogloss"] for e in h], "min"))
+            if "train_acc" in h[0]:
+                panels.append((f"{LABELS[k]}: accuracy", "ronda de boosting", rd, [e["train_acc"] for e in h],
+                               [e["val_acc"] for e in h], "max"))
+    for fname, title in [("autoencoder", "Autoencoder: MSE de reconstrucción")]:
+        p = ctx.out / "metrics" / f"{fname}.json"
+        if p.exists():
+            h = load_json(p)["history"]
+            panels.append((title, "época", [e["epoch"] for e in h], [e["train_mse"] for e in h], [e["val_mse"] for e in h], "min"))
+    p = ctx.out / "metrics" / "siamese.json"
+    if p.exists():
+        h = load_json(p)["history"]
+        panels.append(("Siamesa: triplet loss (train) / mAP (val)", "época", [e["epoch"] for e in h],
+                       [e["loss"] for e in h], [e["val_mAP"] for e in h], "max"))
+    if not panels:
+        return
+    cols = 2
+    rows = math.ceil(len(panels) / cols)
+    fig, axes = plt.subplots(rows, cols, figsize=(12, 3.4 * rows))
+    axes = np.atleast_1d(axes).ravel()
+    for ax, (title, xl, x, tr, va, mode) in zip(axes, panels):
+        ax.plot(x, tr, "-o", ms=3, label="train")
+        ax.plot(x, va, "-o", ms=3, label="validación")
+        best = int(np.argmin(va) if mode == "min" else np.argmax(va))
+        ax.axvline(x[best], color="gray", ls="--", lw=1, label=f"mejor val ({x[best]})")
+        ax.set_title(title, fontsize=10); ax.set_xlabel(xl); ax.legend(fontsize=7); ax.grid(alpha=.3)
+        ax.xaxis.set_major_locator(MaxNLocator(integer=True))
+    for ax in axes[len(panels):]:
+        ax.axis("off")
+    plt.suptitle("Diagnóstico de sobreajuste: curvas de entrenamiento vs validación", fontsize=12)
+    plt.tight_layout(); plt.savefig(ctx.path("figures", "07_overfitting_curvas.png"), dpi=120); plt.close()
+
+
 def step_compare(args):
     import matplotlib.pyplot as plt
     ctx = load_ctx(args)
@@ -586,66 +661,67 @@ def step_compare(args):
     rows = []
     for k in names:
         r = R[k]
+        prec, rec, f1, sup = _prf_from_confusion(r["confusion"])
+        r["_prec"], r["_rec"], r["_f1"] = prec, rec, f1
+        # reporte por clase (precision / recall / F1 / soporte)
+        pd.DataFrame({"clase": ctx.class_names, "precision": prec, "recall": rec, "f1": f1,
+                      "soporte": sup.astype(int)}).to_csv(ctx.path("metrics", f"reporte_por_clase_{k}.csv"), index=False)
         tt = r["train_time_s"] + r.get("train_time_s_encoder", 0.0)
-        rows.append({"Modelo": LABELS[k], "Top-1": r["top1"], "Top-5": r["top5"], "Macro-F1": r["macro_f1"],
+        last = r["history"][-1]
+        gap = (last.get("train_acc", np.nan) - last.get("val_acc", np.nan))
+        rows.append({"Modelo": LABELS[k], "Accuracy": r["top1"], "Top-5": r["top5"],
+                     "Precision": float(prec.mean()), "Recall": float(rec.mean()), "F1": float(f1.mean()),
+                     "Brecha train-val": gap,
                      "Parámetros (M)": (r["params"] / 1e6) if r.get("params") else np.nan,
-                     "Árboles XGB": r.get("n_trees", np.nan),
                      "Entrenamiento": fmt_time(tt), "Entren. (s)": tt,
                      "Inferencia (ms/clip)": r["infer_ms_per_clip"]})
     table = pd.DataFrame(rows)
     table.to_csv(ctx.path("metrics", "comparacion.csv"), index=False)
 
-    # 1) barras de métricas
-    fig, ax = plt.subplots(figsize=(9, 4.5))
-    w = 0.8 / 3
+    # 1) barras: accuracy, precision, recall, F1 (macro)
+    mets = ["Accuracy", "Precision", "Recall", "F1", "Top-5"]
+    fig, ax = plt.subplots(figsize=(11, 4.8))
+    w = 0.8 / len(mets)
     xs = np.arange(len(names))
-    for i, m in enumerate(["Top-1", "Top-5", "Macro-F1"]):
-        bars = ax.bar(xs + (i - 1) * w, table[m], w, label=m)
-        ax.bar_label(bars, fmt="%.2f", fontsize=7)
-    ax.set_xticks(xs, table["Modelo"], fontsize=9); ax.set_ylim(0, 1.05); ax.legend(); ax.set_ylabel("score (test)")
-    ax.set_title(f"UCF101 ({ctx.num_classes} clases) - comparación en test")
+    for i, m in enumerate(mets):
+        bars = ax.bar(xs + (i - (len(mets) - 1) / 2) * w, table[m], w, label=m)
+        ax.bar_label(bars, fmt="%.2f", fontsize=6)
+    ax.set_xticks(xs, table["Modelo"], fontsize=9); ax.set_ylim(0, 1.08); ax.legend(ncol=5, fontsize=8)
+    ax.set_ylabel("score en test (macro)")
+    ax.set_title(f"UCF101 ({ctx.num_classes} clases) - Accuracy, Precision, Recall y F1 en test")
     plt.tight_layout(); plt.savefig(ctx.path("figures", "07_comparacion_metricas.png"), dpi=120); plt.close()
 
-    # 2) eficiencia: tiempo de entrenamiento e inferencia
+    # 2) eficiencia
     fig, axes = plt.subplots(1, 2, figsize=(11, 4))
     axes[0].barh(table["Modelo"], table["Entren. (s)"] / 60); axes[0].set_xlabel("minutos de entrenamiento")
     axes[1].barh(table["Modelo"], table["Inferencia (ms/clip)"]); axes[1].set_xlabel("ms por clip (inferencia)")
     plt.tight_layout(); plt.savefig(ctx.path("figures", "07_comparacion_eficiencia.png"), dpi=120); plt.close()
 
-    # 3) curvas de aprendizaje
-    fig, axes = plt.subplots(1, 2, figsize=(12, 4))
-    for k in names:
-        h = R[k]["history"]
-        if k.startswith("vit"):
-            axes[0].plot([e["epoch"] for e in h], [e["val_acc"] for e in h], label=f"{LABELS[k]} (val)")
-            axes[0].plot([e["epoch"] for e in h], [e["train_acc"] for e in h], "--", alpha=.6, label=f"{LABELS[k]} (train)")
-        else:
-            axes[1].plot([e["round"] for e in h], [e["val_acc"] for e in h], label=f"{LABELS[k]} (val)")
-    axes[0].set_xlabel("época"); axes[0].set_ylabel("accuracy"); axes[0].set_title("ViT"); axes[0].legend(fontsize=7)
-    axes[1].set_xlabel("ronda de boosting"); axes[1].set_ylabel("accuracy"); axes[1].set_title("XGBoost"); axes[1].legend(fontsize=7)
-    plt.tight_layout(); plt.savefig(ctx.path("figures", "07_curvas_aprendizaje.png"), dpi=120); plt.close()
+    # 3) sobreajuste: curvas train vs val de todos los modelos
+    _plot_overfitting(ctx, R)
 
-    # 4) matrices de confusión (mejor ViT vs AE+XGBoost)
+    # 4) matriz de confusión de CADA modelo + panel conjunto
+    for k in names:
+        fig, ax = plt.subplots(figsize=(8, 7) if ctx.num_classes <= 30 else (10, 9))
+        im = _plot_confusion(ax, R[k]["confusion"], ctx.class_names,
+                             f"{LABELS[k]} - matriz de confusión (normalizada por fila)\naccuracy={R[k]['top1']:.3f}")
+        plt.colorbar(im, ax=ax, fraction=0.046)
+        plt.tight_layout(); plt.savefig(ctx.path("figures", f"07_confusion_{k}.png"), dpi=120); plt.close()
+    cols = min(2, len(names)); rws = math.ceil(len(names) / cols)
+    fig, axes = plt.subplots(rws, cols, figsize=(7 * cols, 6.3 * rws))
+    axes = np.atleast_1d(axes).ravel()
+    for ax, k in zip(axes, names):
+        _plot_confusion(ax, R[k]["confusion"], ctx.class_names, f"{LABELS[k]} (acc={R[k]['top1']:.3f})")
+    for ax in axes[len(names):]:
+        ax.axis("off")
+    plt.tight_layout(); plt.savefig(ctx.path("figures", "07_matrices_confusion.png"), dpi=110); plt.close()
+
+    # 5) precision / recall / F1 por clase: mejor ViT vs AE+XGBoost
     vit_keys = [k for k in names if k.startswith("vit")]
     best_vit = max(vit_keys, key=lambda k: R[k]["top1"]) if vit_keys else None
-    pair = [k for k in [best_vit, "xgb_autoencoder"] if k in R]
-    fig, axes = plt.subplots(1, len(pair), figsize=(7 * len(pair), 6))
-    axes = np.atleast_1d(axes)
-    for ax, k in zip(axes, pair):
-        cm = np.array(R[k]["confusion"], float)
-        cm = cm / cm.sum(1, keepdims=True).clip(min=1)
-        ax.imshow(cm, cmap="Blues", vmin=0, vmax=1)
-        ax.set_title(f"{LABELS[k]} - matriz de confusión normalizada")
-        ax.set_xlabel("predicho"); ax.set_ylabel("real")
-        if ctx.num_classes <= 25:
-            ax.set_xticks(range(ctx.num_classes), ctx.class_names, rotation=90, fontsize=7)
-            ax.set_yticks(range(ctx.num_classes), ctx.class_names, fontsize=7)
-    plt.tight_layout(); plt.savefig(ctx.path("figures", "07_matrices_confusion.png"), dpi=120); plt.close()
-
-    # 5) F1 por clase: dónde gana cada uno
     lines = []
     if best_vit and "xgb_autoencoder" in R:
-        fv, fx = np.array(R[best_vit]["per_class_f1"]), np.array(R["xgb_autoencoder"]["per_class_f1"])
+        fv, fx = R[best_vit]["_f1"], R["xgb_autoencoder"]["_f1"]
         diff = fv - fx
         order = np.argsort(diff)
         n = min(10, ctx.num_classes // 2 or 1)
@@ -656,6 +732,16 @@ def step_compare(args):
         ax.set_xlabel(f"F1({LABELS[best_vit]}) - F1(AE + XGBoost)")
         ax.set_title("Clases con mayor diferencia (azul: gana ViT, naranja: gana XGBoost)")
         plt.tight_layout(); plt.savefig(ctx.path("figures", "07_f1_por_clase.png"), dpi=120); plt.close()
+        if ctx.num_classes <= 30:
+            fig, axes = plt.subplots(1, 3, figsize=(15, 0.28 * ctx.num_classes + 2), sharey=True)
+            yy = np.arange(ctx.num_classes)
+            for ax, (m, a, b) in zip(axes, [("Precision", R[best_vit]["_prec"], R["xgb_autoencoder"]["_prec"]),
+                                            ("Recall", R[best_vit]["_rec"], R["xgb_autoencoder"]["_rec"]),
+                                            ("F1", fv, fx)]):
+                ax.barh(yy - 0.2, a, 0.4, label=LABELS[best_vit]); ax.barh(yy + 0.2, b, 0.4, label="AE + XGBoost")
+                ax.set_title(m); ax.set_xlim(0, 1)
+            axes[0].set_yticks(yy, ctx.class_names, fontsize=7); axes[0].invert_yaxis(); axes[2].legend(fontsize=7)
+            plt.tight_layout(); plt.savefig(ctx.path("figures", "07_prf_por_clase.png"), dpi=120); plt.close()
         best_v = [ctx.class_names[i] for i in np.argsort(-fv)[:5]]
         worst_v = [ctx.class_names[i] for i in np.argsort(fv)[:5]]
         best_x = [ctx.class_names[i] for i in np.argsort(-fx)[:5]]
@@ -667,7 +753,7 @@ def step_compare(args):
                   f"- Clases en las que el ViT supera a XGBoost: {(diff > 0).sum()} de {ctx.num_classes}"]
 
     _write_report(ctx, R, table, best_vit, lines)
-    print(table.drop(columns=["Entren. (s)"]).to_string(index=False))
+    print(table.drop(columns=["Entren. (s)"]).round(4).to_string(index=False))
     print(f"[compare] Reporte: {ctx.out / 'REPORTE.md'}")
 
 
@@ -694,16 +780,24 @@ def _write_report(ctx, R, table, best_vit, class_lines):
           f"Clips: {info['counts']}. Frames por clip: {info['num_frames']} @ {info['frame_size']}px.", "",
           "## 1. Clasificación: ViT vs XGBoost (test)", "",
           _md_table(table.drop(columns=["Entren. (s)"])), "",
-          "![métricas](figures/07_comparacion_metricas.png)", "", "![eficiencia](figures/07_comparacion_eficiencia.png)", "",
-          "![curvas](figures/07_curvas_aprendizaje.png)", "", "![confusión](figures/07_matrices_confusion.png)", "",
-          "![f1 por clase](figures/07_f1_por_clase.png)", ""]
+          "Accuracy = top-1. Precision, Recall y F1 son promedios macro (todas las clases pesan igual). "
+          "Brecha train-val = accuracy de train menos accuracy de validación en la última época (indicador de sobreajuste). "
+          "Detalle por clase en `metrics/reporte_por_clase_<modelo>.csv`.", "",
+          "![métricas](figures/07_comparacion_metricas.png)", "",
+          "### Sobreajuste (train vs validación)", "", "![overfitting](figures/07_overfitting_curvas.png)", "",
+          "### Matrices de confusión", "", "![confusión](figures/07_matrices_confusion.png)", "",
+          "### Precision / Recall / F1 por clase", "", "![f1 por clase](figures/07_f1_por_clase.png)", "",
+          "![prf por clase](figures/07_prf_por_clase.png)", "",
+          "### Eficiencia", "", "![eficiencia](figures/07_comparacion_eficiencia.png)", ""]
     if "vit_scratch" in R and "vit_pretrained" in R:
         d = R["vit_pretrained"]["top1"] - R["vit_scratch"]["top1"]
-        h = R["vit_scratch"]["history"][-1]
         md += ["### Observaciones automáticas", "",
-               f"- El ViT preentrenado supera al ViT desde cero por **{d*100:.1f} puntos** de top-1.",
-               f"- Brecha train/val final del ViT desde cero: train acc {h['train_acc']:.3f} vs val acc {h['val_acc']:.3f} "
-               f"(indicador de sobreajuste por falta de datos para entrenar un Transformer desde cero)."]
+               f"- ViT preentrenado vs ViT desde cero: **{d*100:+.1f} puntos** de accuracy."]
+        for k in ["vit_scratch", "vit_pretrained"]:
+            h = R[k]["history"]; last = h[-1]; bi = int(np.argmax([e["val_acc"] for e in h]))
+            md += [f"- {LABELS[k]}: train acc {last['train_acc']:.3f} vs val acc {last['val_acc']:.3f} "
+                   f"(brecha {last['train_acc']-last['val_acc']:+.3f}); mejor val en la época {h[bi]['epoch']} de {len(h)}"
+                   + (" → la validación dejó de mejorar antes del final: señal de sobreajuste." if bi < len(h) - 2 else ".")]
     if best_vit and "xgb_autoencoder" in R:
         d = R[best_vit]["top1"] - R["xgb_autoencoder"]["top1"]
         md += [f"- {LABELS[best_vit]} vs AE + XGBoost: diferencia de **{d*100:+.1f} puntos** de top-1."]
